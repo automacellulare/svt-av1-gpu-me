@@ -53,6 +53,29 @@ selected by SVT. Static blocks may still use the CPU path.
   the two low bits varying, random data, extreme contrast and 8-bit data.
   The test also covers independent strides, missing low bits and partial edges.
 
+## Exact search optimizations
+
+A native 10-bit block skips both hierarchical levels and full-pixel
+search only when **every** padded luma sample matches the reference at
+zero displacement. Zero is always searched, has no motion penalty and
+gives zero distortion for every partition in this case. Nonzero vectors
+have positive penalties. The test compares complete samples, including
+the two low bits.
+
+When the refined and zero-centered windows overlap, each duplicate
+position has the same distortion and penalty in both windows. The earlier
+window always wins ties, so the second visit can be skipped. Both pixel
+depths use warp reductions on the complete packed cost and position key.
+The scalar test includes exact matches, an isolated low-bit change at
+the last sample and translations in opposite directions.
+
+For performance comparisons, use identical Release builds with NASM
+and SIMD enabled, identical Y4M inputs and the same encoder options.
+Alternate build order, check the native counters and compare the IVF
+outputs byte for byte. The reported ME time includes host work and
+transfers. Compare total encoding time as well. A CPU-only encode may
+select different motion vectors and produce different bytes.
+
 ## Limits
 
 The ten-bit path skips asynchronous prefetch to keep both source planes
