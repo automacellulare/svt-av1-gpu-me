@@ -391,7 +391,10 @@ struct GpuMeContext {
 GpuMeContext g_ctx;
 thread_local int t_laneIdx = NUM_LANES - 1; // workers override; ME threads use last lane
 
+void stopPrefetch();
+
 void reportStats() {
+    stopPrefetch();
     fprintf(stderr,
             "[GPU_ME] pairs: %llu  hits: %llu | gpu ms (worker/ME): %.0f/%.0f | ME cv-wait ms: %.0f "
             "(%llu waits, %llu ME computes, %llu acquire fails)\n",
@@ -685,7 +688,23 @@ struct PrefetchPool {
     std::mutex qMtx;
     std::condition_variable qCv;
     std::deque<PrefetchReq> queue;
+    std::array<std::thread, NUM_WORKERS> workers;
     bool started = false;
+    bool stopping = false;
+
+    // Join before the condition variable is destroyed. Also used if CUDA
+    // initialization failed and no stats callback was registered.
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(qMtx);
+            stopping = true;
+            queue.clear();
+        }
+        qCv.notify_all();
+        for (auto& worker : workers)
+            if (worker.joinable()) worker.join();
+    }
+    ~PrefetchPool() { stop(); }
 
     static constexpr size_t QUEUE_CAP = 64; // must cover a mini-GOP burst
 
@@ -696,7 +715,8 @@ struct PrefetchPool {
             PrefetchReq req;
             {
                 std::unique_lock<std::mutex> lk(qMtx);
-                qCv.wait(lk, [&] { return !queue.empty(); });
+                qCv.wait(lk, [&] { return stopping || !queue.empty(); });
+                if (stopping) return;
                 req = queue.front();
                 queue.pop_front();
             }
@@ -710,8 +730,9 @@ struct PrefetchPool {
     void enqueue(const PrefetchReq& req) {
         {
             std::lock_guard<std::mutex> lk(qMtx);
+            if (stopping) return;
             if (!started) {
-                for (int i = 0; i < NUM_WORKERS; i++) std::thread([this, i] { run(i); }).detach();
+                for (int i = 0; i < NUM_WORKERS; i++) workers[i] = std::thread([this, i] { run(i); });
                 started = true;
             }
             if (queue.size() >= QUEUE_CAP) queue.pop_front();
@@ -722,6 +743,7 @@ struct PrefetchPool {
 };
 
 PrefetchPool g_prefetch;
+void stopPrefetch() { g_prefetch.stop(); }
 
 } // namespace
 
