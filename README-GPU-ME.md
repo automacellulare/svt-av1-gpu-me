@@ -1,5 +1,7 @@
 # SVT-AV1 with CUDA GPU motion-estimation offload
 
+**Experimental branch:** [Native 10-bit CUDA motion search and tests](Docs/CUDA-10bit.md).
+
 An experimental fork of [SVT-AV1](https://gitlab.com/AOMediaCodec/SVT-AV1)
 that offloads open-loop motion estimation (and temporal filtering's motion
 search) to an NVIDIA GPU via CUDA, and uses the GPU's search quality to
@@ -61,7 +63,7 @@ any GPU failure falls back to the CPU search per picture).
 
 ## Caveats
 
-- Experimental / proof-of-concept quality. 8-bit only; no super-res/resize
+- Experimental / proof-of-concept quality. 8-bit search by default. Opt in with `SVT_GPU_ME_10BIT=1` for 10-bit input. No super-res/resize
   (falls back to CPU); tested on Windows + RTX 4080 with one content type.
   Expect rough edges elsewhere.
 - Warning to patch authors: fields added to `MeContext` must go at the END
