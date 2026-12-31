@@ -2945,52 +2945,86 @@ static EbErrorType svt_aom_motion_estimation_b64_inner(
     bool gpu_me_done = false;
     // SVT_GPU_ME_TF=0 keeps temporal filtering's motion search on the CPU
     // (open-loop ME still offloaded) for isolating the two effects.
-    static int gpu_tf_enabled = -1;
-    if (gpu_tf_enabled < 0) {
-        const char* tf_env = getenv("SVT_GPU_ME_TF");
-        gpu_tf_enabled     = tf_env ? atoi(tf_env) : 1;
-    }
-    if (svt_gpu_me_enabled() && (me_ctx->me_type != ME_MCTF || gpu_tf_enabled)) {
+    const char* tf_env = getenv("SVT_GPU_ME_TF");
+    bool gpu_tf_enabled = !tf_env || atoi(tf_env);
+    if (svt_gpu_me_enabled() && !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
+        (me_ctx->me_type != ME_MCTF || gpu_tf_enabled)) {
         // Generation key: 0 for open-loop ME (post-TF pixel content);
         // center_pic_num+1 for temporal-filtering ME, whose source/reference
         // pixels predate in-place filtering and must not share cache entries.
         const uint64_t gpu_gen = me_ctx->me_type == ME_MCTF ? pcs->picture_number + 1 : 0;
-        GpuMeRef       gpu_refs[GPU_ME_MAX_REFS];
+        GpuMeRef       gpu_refs[GPU_ME_MAX_REFS] = {0};
+        bool valid = true;
+#ifdef SVT_CUDA_ME
+        const bool native10 = pcs->scs->static_config.encoder_bit_depth == 10 && svt_gpu_me_native10();
+        const EbPaReferenceObject* src_pa = (const EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
+        if (native10) {
+            valid = src_pa->gpu_width && src_pa->gpu_height && src_pa->input_padded_pic->y_buffer == input_ptr->y_buffer &&
+                (src_pa->gpu_width + 63) / 64 == (pcs->aligned_width + 63) / 64 &&
+                (src_pa->gpu_height + 63) / 64 == (pcs->aligned_height + 63) / 64;
+        }
+#endif
         int            gpu_num_refs = 0;
         for (uint32_t li = REF_LIST_0; li < num_of_list_to_search; ++li) {
-            for (uint8_t ri = 0; ri < me_ctx->num_of_ref_pic_to_search[li] && gpu_num_refs < GPU_ME_MAX_REFS; ++ri) {
+            if (gpu_num_refs + me_ctx->num_of_ref_pic_to_search[li] > GPU_ME_MAX_REFS) {
+                valid = false;
+                break;
+            }
+            for (uint8_t ri = 0; ri < me_ctx->num_of_ref_pic_to_search[li]; ++ri) {
                 uint16_t             gpu_dist;
                 EbPictureBufferDesc* gpu_ref_pic = get_me_reference(
                     pcs, me_ctx, (uint8_t)li, ri, 2, &gpu_dist, input_ptr->width, input_ptr->height);
+#ifdef SVT_CUDA_ME
+                if (native10) {
+                    const EbPaReferenceObject* pa = me_ctx->me_type == ME_MCTF
+                        ? (const EbPaReferenceObject*)me_ctx->alt_ref_reference_ptr
+                        : (const EbPaReferenceObject*)pcs->ref_pa_pic_ptr_array[li][ri]->object_ptr;
+                    if (!pa || pa->input_padded_pic != gpu_ref_pic || !pa->gpu_low2 ||
+                        pa->gpu_width != src_pa->gpu_width || pa->gpu_height != src_pa->gpu_height) {
+                        valid = false;
+                        break;
+                    }
+                    gpu_refs[gpu_num_refs].low2 = pa->gpu_low2;
+                    gpu_refs[gpu_num_refs].low2_stride = (pa->gpu_width + 3) / 4;
+                }
+#endif
                 gpu_refs[gpu_num_refs].y       = gpu_ref_pic->y_buffer;
                 gpu_refs[gpu_num_refs].stride  = gpu_ref_pic->y_stride;
                 gpu_refs[gpu_num_refs].pic_num = me_ctx->me_ds_ref_array[li][ri].picture_number;
                 gpu_num_refs++;
             }
         }
-        if (gpu_num_refs) {
+        if (valid && gpu_num_refs) {
             // Per-picture pinned handle, cached in the ME context so the
             // per-b64 path below is lock-free pointer arithmetic.
             int gpu_slot = -1;
             for (int sl = 0; sl < 8; sl++) {
                 if (me_ctx->gpu_me_slots[sl].handle && me_ctx->gpu_me_slots[sl].pic == pcs->picture_number &&
-                    me_ctx->gpu_me_slots[sl].gen == gpu_gen && me_ctx->gpu_me_slots[sl].ref0 == gpu_refs[0].pic_num &&
+                    me_ctx->gpu_me_slots[sl].gen == gpu_gen &&
                     me_ctx->gpu_me_slots[sl].nrefs == gpu_num_refs) {
+                    int i = 0;
+                    while (i < gpu_num_refs && me_ctx->gpu_me_slots[sl].refs[i] == gpu_refs[i].pic_num) ++i;
+                    if (i != gpu_num_refs) continue;
                     gpu_slot = sl;
                     break;
                 }
             }
             if (gpu_slot < 0) {
                 const GpuMeB64Result* gpu_bases[GPU_ME_MAX_REFS];
-                void*                 gpu_handle = svt_gpu_me_acquire(input_ptr->y_buffer,
-                                                      input_ptr->y_stride,
-                                                      pcs->picture_number,
-                                                      gpu_gen,
-                                                      gpu_refs,
-                                                      gpu_num_refs,
-                                                      pcs->aligned_width,
-                                                      pcs->aligned_height,
-                                                      gpu_bases);
+                void* gpu_handle;
+#ifdef SVT_CUDA_ME
+                if (native10) {
+                    GpuMeRef src = {input_ptr->y_buffer, input_ptr->y_stride, pcs->picture_number,
+                                    src_pa->gpu_low2, (src_pa->gpu_width + 3) / 4};
+                    gpu_handle = svt_gpu_me_acquire10(&src, gpu_gen, gpu_refs, gpu_num_refs,
+                                                       src_pa->gpu_width, src_pa->gpu_height, gpu_bases);
+                } else
+#endif
+                {
+                    gpu_handle = svt_gpu_me_acquire(input_ptr->y_buffer, input_ptr->y_stride, pcs->picture_number,
+                                                     gpu_gen, gpu_refs, gpu_num_refs, pcs->aligned_width,
+                                                     pcs->aligned_height, gpu_bases);
+                }
                 if (gpu_handle) {
                     gpu_slot                 = me_ctx->gpu_me_slot_next;
                     me_ctx->gpu_me_slot_next = (me_ctx->gpu_me_slot_next + 1) & 7;
@@ -2998,7 +3032,8 @@ static EbErrorType svt_aom_motion_estimation_b64_inner(
                         svt_gpu_me_release(me_ctx->gpu_me_slots[gpu_slot].handle);
                     me_ctx->gpu_me_slots[gpu_slot].pic    = pcs->picture_number;
                     me_ctx->gpu_me_slots[gpu_slot].gen    = gpu_gen;
-                    me_ctx->gpu_me_slots[gpu_slot].ref0   = gpu_refs[0].pic_num;
+                    for (int i = 0; i < gpu_num_refs; ++i)
+                        me_ctx->gpu_me_slots[gpu_slot].refs[i] = gpu_refs[i].pic_num;
                     me_ctx->gpu_me_slots[gpu_slot].nrefs  = gpu_num_refs;
                     me_ctx->gpu_me_slots[gpu_slot].handle = gpu_handle;
                     for (int i = 0; i < gpu_num_refs; i++) me_ctx->gpu_me_slots[gpu_slot].bases[i] = gpu_bases[i];

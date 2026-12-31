@@ -201,11 +201,38 @@ EbErrorType svt_reference_object_reset(EbReferenceObject* ref_object, SequenceCo
     return EB_ErrorNone;
 }
 
+#ifdef SVT_CUDA_ME
+#include "svt_gpu_me.h"
+
+void svt_gpu_save_low2(EbPaReferenceObject* pa, const EbPictureBufferDesc* input, const SequenceControlSet* scs) {
+    pa->gpu_width = pa->gpu_height = 0;
+    if (scs->static_config.encoder_bit_depth != 10 || !svt_gpu_me_native10() ||
+        !input->y_buffer_bit_inc || input->y_buffer != pa->input_padded_pic->y_buffer ||
+        input->width <= scs->max_input_pad_right || input->height <= scs->max_input_pad_bottom ||
+        input->y_stride < input->width || (input->y_stride & 3))
+        return;
+    // Ignore SVT alignment padding: both planes must replicate the same edge.
+    const int width = input->width - scs->max_input_pad_right;
+    const int height = input->height - scs->max_input_pad_bottom;
+    const int pitch = (width + 3) / 4;
+    uint8_t* dst = (uint8_t*)realloc(pa->gpu_low2, (size_t)pitch * height);
+    if (!dst) return; // invalid dimensions force the CPU path
+    pa->gpu_low2 = dst;
+    for (int row = 0; row < height; ++row)
+        memcpy(dst + (size_t)row * pitch, input->y_buffer_bit_inc + (size_t)row * (input->y_stride / 4), pitch);
+    pa->gpu_width = (uint16_t)width;
+    pa->gpu_height = (uint16_t)height;
+}
+#endif
+
 static void svt_pa_reference_object_dctor(EbPtr p) {
     EbPaReferenceObject* obj = (EbPaReferenceObject*)p;
     if (obj->dummy_obj) {
         return;
     }
+#ifdef SVT_CUDA_ME
+    free(obj->gpu_low2);
+#endif
     EB_DELETE(obj->input_padded_pic);
     EB_DELETE(obj->quarter_downsampled_picture_ptr);
     EB_DELETE(obj->sixteenth_downsampled_picture_ptr);
@@ -290,6 +317,10 @@ EbErrorType svt_pa_reference_object_ctor(EbPaReferenceObject* pa_ref_obj_, EbPtr
     EbPictureBufferDescInitData* picture_buffer_desc_init_data_ptr = (EbPictureBufferDescInitData*)object_init_data_ptr;
 
     pa_ref_obj_->dctor = svt_pa_reference_object_dctor;
+#ifdef SVT_CUDA_ME
+    pa_ref_obj_->gpu_low2 = NULL;
+    pa_ref_obj_->gpu_width = pa_ref_obj_->gpu_height = 0;
+#endif
 
     // Reference picture constructor
     EB_NEW(pa_ref_obj_->input_padded_pic, svt_picture_buffer_desc_ctor, (EbPtr)picture_buffer_desc_init_data_ptr);

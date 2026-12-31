@@ -84,7 +84,16 @@ typedef struct EbPaReferenceObject {
     uint64_t picture_number;
     uint64_t avg_luma;
     uint8_t  dummy_obj;
+#ifdef SVT_CUDA_ME
+    // Input chroma/low bits may be recycled before this PA reference.
+    uint8_t* gpu_low2;
+    uint16_t gpu_width, gpu_height;
+#endif
 } EbPaReferenceObject;
+
+#ifdef SVT_CUDA_ME
+void svt_gpu_save_low2(EbPaReferenceObject* pa, const EbPictureBufferDesc* input, const SequenceControlSet* scs);
+#endif
 
 typedef struct EbPaReferenceObjectDescInitData {
     EbPictureBufferDescInitData reference_picture_desc_init_data;

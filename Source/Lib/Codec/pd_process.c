@@ -18,6 +18,17 @@
 #include "pd_process.h"
 #ifdef SVT_ENABLE_GPU_ME
 #include "svt_gpu_me.h"
+
+// The native path acquires its split planes synchronously in the ME stage.
+// Do not enqueue raw buffer pointers that may be rewritten after filtering.
+static bool gpu_prefetch_allowed(const SequenceControlSet* scs) {
+#ifdef SVT_CUDA_ME
+    if (scs->static_config.encoder_bit_depth == 10 && svt_gpu_me_native10()) return false;
+#else
+    (void)scs;
+#endif
+    return svt_gpu_me_enabled() != 0;
+}
 #endif
 #include "definitions.h"
 #include "enc_handle.h"
@@ -4689,7 +4700,7 @@ static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, Pi
         // Prefetch TF's motion searches (center vs each window neighbor) so
         // the TF tasks below find them cached. Generation = center+1 keys
         // pre-filter content apart from later open-loop ME on the same pics.
-        if (svt_gpu_me_enabled()) {
+        if (gpu_prefetch_allowed(pcs->scs)) {
             GpuMeRef tf_refs[GPU_ME_MAX_REFS];
             int      tf_n    = 0;
             int      tf_ctr  = pcs->past_altref_nframes;
@@ -4745,6 +4756,10 @@ static void mctf_frame(SequenceControlSet* scs, PictureParentControlSet* pcs, Pi
             }
         }
 
+#ifdef SVT_CUDA_ME
+        // All TF segments are done. Refresh the PA snapshot before open-loop ME.
+        svt_gpu_save_low2((EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr, pcs->enhanced_pic, scs);
+#endif
         if (pcs->tf_tot_horz_blks > pcs->tf_tot_vert_blks * 6 / 4) {
             pd_ctx->tf_motion_direction = 0;
         } else if (pcs->tf_tot_vert_blks > pcs->tf_tot_horz_blks * 6 / 4) {
@@ -4895,7 +4910,7 @@ static void send_picture_out(SequenceControlSet* scs, PictureParentControlSet* p
 #ifdef SVT_ENABLE_GPU_ME
     // Kick the GPU ME for this picture before its ME tasks are posted, so
     // results are already cached when the ME stage requests them.
-    if (svt_gpu_me_enabled() && !pcs->frame_superres_enabled && !pcs->frame_resize_enabled) {
+    if (gpu_prefetch_allowed(pcs->scs) && !pcs->frame_superres_enabled && !pcs->frame_resize_enabled) {
         GpuMeRef gpu_refs[GPU_ME_MAX_REFS];
         int      gpu_num_refs = 0;
         uint8_t  ref_counts[2] = {pcs->ref_list0_count_try, pcs->ref_list1_count_try};

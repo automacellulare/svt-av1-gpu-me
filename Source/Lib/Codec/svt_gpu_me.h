@@ -33,6 +33,8 @@ typedef struct GpuMeRef {
     const uint8_t* y;
     int stride;
     uint64_t pic_num;
+    const uint8_t* low2; // optional, four packed samples per byte (MSB first)
+    int low2_stride;     // bytes per row
 } GpuMeRef;
 
 #define GPU_ME_MAX_REFS 8
@@ -49,6 +51,12 @@ void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64_t src_pic_
                          const GpuMeRef* refs, int num_refs, int width, int height,
                          const GpuMeB64Result** bases);
 void svt_gpu_me_release(void* handle);
+
+/* CUDA only. All split luma planes must remain valid through this synchronous
+ * acquisition. Filtering and open-loop results have distinct generations. */
+int svt_gpu_me_native10(void);
+void* svt_gpu_me_acquire10(const GpuMeRef* src, uint64_t generation, const GpuMeRef* refs,
+                           int num_refs, int width, int height, const GpuMeB64Result** bases);
 
 /* Asynchronously compute the picture's ME on a worker thread so results are
  * cached before the ME stage requests them. Best effort; never blocks. */

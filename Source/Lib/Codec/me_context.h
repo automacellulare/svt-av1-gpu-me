@@ -486,7 +486,7 @@ typedef struct MeContext {
 #ifdef SVT_ENABLE_GPU_ME
     // Per-picture GPU-ME handle cache: per-b64 injection then needs no locks.
     struct {
-        uint64_t    pic, gen, ref0;
+        uint64_t    pic, gen, refs[8];
         int32_t     nrefs;
         void*       handle;
         const void* bases[8];

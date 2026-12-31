@@ -342,7 +342,7 @@ if(SVT_GPU_ME)
         target_link_libraries(GPU_ME_LIB PUBLIC stdc++)
     endif()
     target_compile_options(GPU_ME_LIB PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3>)
-    target_compile_definitions(CODEC PRIVATE SVT_ENABLE_GPU_ME=1)
+    target_compile_definitions(CODEC PRIVATE SVT_ENABLE_GPU_ME=1 SVT_CUDA_ME=1)
     target_link_libraries(SvtAv1Enc PUBLIC "$<BUILD_INTERFACE:GPU_ME_LIB>" "$<BUILD_INTERFACE:CUDA::cudart_static>")
 endif()
 

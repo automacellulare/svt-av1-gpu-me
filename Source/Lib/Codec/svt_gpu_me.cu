@@ -1,7 +1,7 @@
 // CUDA implementation of the open-loop hierarchical ME offload.
 // Kernels are the (bit-exact-verified) design from the standalone PoC:
 // 3-level pyramid, HME L0 full search / L1 refine / full-pel 85-sub-block
-// search with warp-synchronous aggregation and __vsadu4 SIMD SADs.
+// search with warp-synchronous aggregation and packed 8-bit or 10-bit SADs.
 #include "svt_gpu_me.h"
 
 #include <cuda_runtime.h>
@@ -42,24 +42,30 @@ constexpr int FP_RANGE = 12;
 
 // ---------------------------------------------------------------- kernels ---
 
-// Copy a strided luma plane into a 64-aligned padded plane, edge-replicated.
-__global__ void padKernel(const uint8_t* __restrict__ src, int srcStride, int w, int h, uint8_t* __restrict__ dst,
-                          int padW, int padH) {
+// Resolve split planes before any level of the search. CUDA stores each
+// reconstructed 10-bit sample in one unsigned 16-bit lane.
+template <typename Pixel>
+__global__ void padKernel(const uint8_t* src, const uint8_t* low, int w, int h, Pixel* dst, int padW, int padH) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= padW || y >= padH) return;
-    int sx = x < w ? x : w - 1, sy = y < h ? y : h - 1;
-    dst[(size_t)y * padW + x] = src[(size_t)sy * srcStride + sx];
+    int sx = min(x, w - 1), sy = min(y, h - 1);
+    unsigned value = src[(size_t)sy * w + sx];
+    if (sizeof(Pixel) == 2) {
+        unsigned bits = low[(size_t)sy * ((w + 3) / 4) + sx / 4];
+        value = (value << 2) | ((bits >> (6 - 2 * (sx & 3))) & 3);
+    }
+    dst[(size_t)y * padW + x] = (Pixel)value;
 }
 
-__global__ void downsample2xKernel(const uint8_t* __restrict__ in, int inW, uint8_t* __restrict__ out, int outW,
-                                   int outH) {
+template <typename Pixel>
+__global__ void downsample2xKernel(const Pixel* in, int inW, Pixel* out, int outW, int outH) {
     int x = blockIdx.x * blockDim.x + threadIdx.x;
     int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= outW || y >= outH) return;
-    const uint8_t* r0 = in + (size_t)(2 * y) * inW + 2 * x;
-    const uint8_t* r1 = r0 + inW;
-    out[(size_t)y * outW + x] = (uint8_t)((r0[0] + r0[1] + r1[0] + r1[1] + 2) >> 2);
+    const Pixel* r0 = in + (size_t)(2 * y) * inW + 2 * x;
+    const Pixel* r1 = r0 + inW;
+    out[(size_t)y * outW + x] = (Pixel)((r0[0] + r0[1] + r1[0] + r1[1] + 2) >> 2);
 }
 
 __device__ inline void clampWindow(int center, int range, int lo, int hi, int& c0, int& c1) {
@@ -68,9 +74,20 @@ __device__ inline void clampWindow(int center, int range, int lo, int hi, int& c
     if (c0 > c1) c0 = c1 = min(max(center, lo), hi);
 }
 
-__device__ inline uint32_t sad8px(uint32_t s0, uint32_t s1, const uint32_t* __restrict__ words, int shiftBits) {
-    uint32_t w0 = words[0], w1 = words[1], w2 = words[2];
-    return __vsadu4(s0, __funnelshift_r(w0, w1, shiftBits)) + __vsadu4(s1, __funnelshift_r(w1, w2, shiftBits));
+// Compare a complete row. Shared reference rows have a trailing word
+// so a disaligned vector can be assembled without unaligned loads.
+template <typename Pixel, int N>
+__device__ __forceinline__ uint32_t rowSad(const uint32_t* src, const Pixel* ref, int offset) {
+    constexpr int perWord = 4 / sizeof(Pixel);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(ref) + offset / perWord;
+    const int shift = (offset % perWord) * 8 * sizeof(Pixel);
+    uint32_t sad = 0;
+    #pragma unroll
+    for (int k = 0; k < N / perWord; ++k) {
+        uint32_t b = __funnelshift_r(words[k], words[k+1], shift);
+        sad += sizeof(Pixel) == 2 ? __vsadu2(src[k], b) : __vsadu4(src[k], b);
+    }
+    return sad;
 }
 
 // Block-wide (min SAD, min position) reduction; returns winner to all threads.
@@ -88,9 +105,9 @@ __device__ unsigned long long reduceMinKey(unsigned long long key, unsigned long
 }
 
 // HME L0 phase: 16x16 at 1/16 area, full search around (0,0).
-template <int THREADS>
-__device__ short2 hme0Phase(const uint8_t* __restrict__ src, const uint8_t* __restrict__ ref, int w, int h, int bx,
-                            int by, uint8_t* srcSh, uint8_t* refSh, unsigned long long* shKey) {
+template <int THREADS, typename Pixel>
+__device__ short2 hme0Phase(const Pixel* __restrict__ src, const Pixel* __restrict__ ref, int w, int h, int bx,
+                            int by, Pixel* srcSh, Pixel* refSh, unsigned long long* shKey) {
     constexpr int REF_STRIDE = 68;
     int x0, x1, y0, y1;
     clampWindow(0, HME0_RANGE, -bx, w - 16 - bx, x0, x1);
@@ -113,12 +130,7 @@ __device__ short2 hme0Phase(const uint8_t* __restrict__ src, const uint8_t* __re
         uint32_t sad = 0;
         for (int y = 0; y < 16; y++) {
             int o = (py + y) * REF_STRIDE + px;
-            const uint32_t* rw32 = (const uint32_t*)(refSh + (o & ~3));
-            int shift = (o & 3) * 8;
-            sad += __vsadu4(srcW[y * 4 + 0], __funnelshift_r(rw32[0], rw32[1], shift)) +
-                __vsadu4(srcW[y * 4 + 1], __funnelshift_r(rw32[1], rw32[2], shift)) +
-                __vsadu4(srcW[y * 4 + 2], __funnelshift_r(rw32[2], rw32[3], shift)) +
-                __vsadu4(srcW[y * 4 + 3], __funnelshift_r(rw32[3], rw32[4], shift));
+            sad += rowSad<Pixel, 16>(srcW + y * (16 * sizeof(Pixel) / 4), refSh, o);
         }
         bestKey = min(bestKey, ((unsigned long long)sad << 24) | (unsigned)pos);
     }
@@ -128,9 +140,9 @@ __device__ short2 hme0Phase(const uint8_t* __restrict__ src, const uint8_t* __re
 }
 
 // HME L1 phase: 32x32 at 1/4 area around 2x the L0 vector.
-template <int THREADS>
-__device__ short2 hme1Phase(const uint8_t* __restrict__ src, const uint8_t* __restrict__ ref, int w, int h, int bx,
-                            int by, short2 l0, uint8_t* srcSh, uint8_t* refSh, unsigned long long* shKey) {
+template <int THREADS, typename Pixel>
+__device__ short2 hme1Phase(const Pixel* __restrict__ src, const Pixel* __restrict__ ref, int w, int h, int bx,
+                            int by, short2 l0, Pixel* srcSh, Pixel* refSh, unsigned long long* shKey) {
     constexpr int REF_STRIDE = 44;
     int x0, x1, y0, y1;
     clampWindow(l0.x * 2, HME1_RANGE, -bx, w - 32 - bx, x0, x1);
@@ -153,14 +165,7 @@ __device__ short2 hme1Phase(const uint8_t* __restrict__ src, const uint8_t* __re
         uint32_t sad = 0;
         for (int y = 0; y < 32; y++) {
             int o = (py + y) * REF_STRIDE + px;
-            const uint32_t* rw32 = (const uint32_t*)(refSh + (o & ~3));
-            int shift = (o & 3) * 8;
-            uint32_t prev = rw32[0];
-            for (int k = 0; k < 8; k++) {
-                uint32_t next = rw32[k + 1];
-                sad += __vsadu4(srcW[y * 8 + k], __funnelshift_r(prev, next, shift));
-                prev = next;
-            }
+            sad += rowSad<Pixel, 32>(srcW + y * (32 * sizeof(Pixel) / 4), refSh, o);
         }
         bestKey = ((unsigned long long)sad << 24) | (unsigned)pos;
     }
@@ -187,6 +192,7 @@ struct MeLaunchArgs {
 // 64x64 of every launched reference (grid = (blocks, refs)). The levels of
 // one 64x64 depend only on each other, so they chain inside the block with
 // shared-memory reuse; results land directly in SVT-AV1's ME layout.
+template <typename Pixel>
 __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int blocks,
                              GpuMeB64Result* __restrict__ results) {
     constexpr int WARPS = 8;
@@ -195,34 +201,38 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
     int blk = blockIdx.x, ri = blockIdx.y;
     int bx = (blk % cols) * B64, by = (blk / cols) * B64;
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const uint8_t* src = args.src.full;
-    const uint8_t* ref = args.refs[ri].full;
+    const Pixel* src = reinterpret_cast<const Pixel*>(args.src.full);
+    const Pixel* ref = reinterpret_cast<const Pixel*>(args.refs[ri].full);
+    constexpr int words8 = 8 * sizeof(Pixel) / 4;
+    constexpr uint32_t scale = sizeof(Pixel) == 2 ? 4u : 1u;
 
-    __shared__ __align__(4) uint8_t srcShSmall[32 * 32];
-    __shared__ __align__(4) uint8_t refShSmall[64 * 68 + 4];
+    __shared__ __align__(4) Pixel srcShSmall[32 * 32];
+    __shared__ __align__(4) Pixel refShSmall[64 * 68 + 4];
     __shared__ unsigned long long shKey[THREADS];
 
-    short2 l0 = hme0Phase<THREADS>(args.src.sixteenth, args.refs[ri].sixteenth, w / 4, h / 4, (blk % cols) * 16,
-                                   (blk / cols) * 16, srcShSmall, refShSmall, shKey);
-    short2 l1 = hme1Phase<THREADS>(args.src.quarter, args.refs[ri].quarter, w / 2, h / 2, (blk % cols) * 32,
-                                   (blk / cols) * 32, l0, srcShSmall, refShSmall, shKey);
+    short2 l0 = hme0Phase<THREADS>(reinterpret_cast<const Pixel*>(args.src.sixteenth),
+                                   reinterpret_cast<const Pixel*>(args.refs[ri].sixteenth), w / 4, h / 4,
+                                   bx / 4, by / 4, srcShSmall, refShSmall, shKey);
+    short2 l1 = hme1Phase<THREADS>(reinterpret_cast<const Pixel*>(args.src.quarter),
+                                   reinterpret_cast<const Pixel*>(args.refs[ri].quarter), w / 2, h / 2,
+                                   bx / 2, by / 2, l0, srcShSmall, refShSmall, shKey);
     // Full-pel searches two windows: around the HME predictor and around
     // (0,0) — SVT's CPU search has an equivalent zero-MV check; without it,
     // HME wandering on flat/noisy blocks yields worse-than-zero MVs.
     int winCx[2] = {l1.x * 2, 0}, winCy[2] = {l1.y * 2, 0};
     int numWin = (l1.x | l1.y) ? 2 : 1;
 
-    __shared__ __align__(4) uint8_t refSh[88 * REF_STRIDE + 4];
+    __shared__ __align__(4) Pixel refSh[88 * REF_STRIDE + 4];
     int sub8x = (lane & 7) * 8, sub8y = (lane >> 3) * 8;
-    uint32_t srcA[16], srcB[16];
-    {
-        const uint8_t* pA = src + (size_t)(by + sub8y) * w + bx + sub8x;
-        const uint8_t* pB = pA + (size_t)32 * w;
-        for (int y = 0; y < 8; y++) {
-            srcA[y * 2] = *(const uint32_t*)(pA + (size_t)y * w);
-            srcA[y * 2 + 1] = *(const uint32_t*)(pA + (size_t)y * w + 4);
-            srcB[y * 2] = *(const uint32_t*)(pB + (size_t)y * w);
-            srcB[y * 2 + 1] = *(const uint32_t*)(pB + (size_t)y * w + 4);
+    uint32_t srcA[8 * words8], srcB[8 * words8];
+    const Pixel* pA = src + (size_t)(by + sub8y) * w + bx + sub8x;
+    const Pixel* pB = pA + (size_t)32 * w;
+    #pragma unroll
+    for (int y = 0; y < 8; y++) {
+        #pragma unroll
+        for (int k = 0; k < words8; ++k) {
+            srcA[y * words8 + k] = reinterpret_cast<const uint32_t*>(pA + (size_t)y * w)[k];
+            srcB[y * words8 + k] = reinterpret_cast<const uint32_t*>(pB + (size_t)y * w)[k];
         }
     }
     __shared__ uint32_t scr[WARPS][84];
@@ -249,19 +259,17 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
         uint32_t sadA = 0, sadB = 0;
         {
             int oA = (py + sub8y) * REF_STRIDE + px + sub8x;
-            int shift = (oA & 3) * 8;
+            #pragma unroll
             for (int y = 0; y < 8; y++) {
-                const uint32_t* rowA = (const uint32_t*)(refSh + ((oA + y * REF_STRIDE) & ~3));
-                const uint32_t* rowB = rowA + 8 * REF_STRIDE;
-                sadA += sad8px(srcA[y * 2], srcA[y * 2 + 1], rowA, shift);
-                sadB += sad8px(srcB[y * 2], srcB[y * 2 + 1], rowB, shift);
+                sadA += rowSad<Pixel, 8>(srcA + y * words8, refSh, oA + y * REF_STRIDE);
+                sadB += rowSad<Pixel, 8>(srcB + y * words8, refSh, oA + (32 + y) * REF_STRIDE);
             }
         }
         // MV-cost regularization: bias toward short/zero vectors so the
         // exhaustive search does not noise-fit on flat content.
         {
             int pdx = x0 + px, pdy = y0 + py;
-            uint32_t pen = 4u * (uint32_t)(abs(pdx) + abs(pdy));
+            uint32_t pen = scale * 4u * (uint32_t)(abs(pdx) + abs(pdy));
             sadA += pen;
             sadB += pen;
         }
@@ -329,8 +337,11 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
         // The MV-cost penalty steered selection only; report the raw SAD
         // (recoverable: penalty is a function of the winning MV and level).
         uint32_t nSub8 = tid == 0 ? 64u : tid < 5 ? 16u : tid < 21 ? 4u : 1u;
-        uint32_t pen = 4u * nSub8 * (uint32_t)(abs(dx) + abs(dy));
-        out.sad[svt] = (uint32_t)(best >> 32) - pen;
+        uint32_t pen = scale * 4u * nSub8 * (uint32_t)(abs(dx) + abs(dy));
+        // Select the winner with all ten bits. Only normalize the returned
+        // distortion to SVT's 8-bit thresholds after removing the MV penalty.
+        const uint32_t raw = (uint32_t)(best >> 32) - pen;
+        out.sad[svt] = (raw + scale / 2) / scale;
         out.mv[svt] = ((uint32_t)(uint16_t)(int16_t)dy << 16) | (uint16_t)(int16_t)dx;
     }
 }
@@ -376,8 +387,9 @@ struct GpuMeContext {
     std::map<std::pair<uint64_t, uint64_t>, GpuFrame> frames; // (generation, picNum)
     std::deque<GpuFrame> retired; // deferred frees: other lanes may still read
     std::map<std::array<uint64_t, 3>, std::shared_ptr<PairEntry>> pairs; // (gen, src, ref)
-    uint64_t useCounter = 0;
+    std::atomic<uint64_t> useCounter{0};
     uint64_t pairsComputed = 0, cacheHits = 0;
+    uint64_t open10 = 0, tf10 = 0;
     long long gpuNsWorker = 0, gpuNsMe = 0, waitNsMe = 0;
     uint64_t meWaits = 0, meComputes = 0;
     std::atomic<uint64_t> acquireFails{0};
@@ -395,6 +407,9 @@ void stopPrefetch();
 
 void reportStats() {
     stopPrefetch();
+    if (g_ctx.open10 || g_ctx.tf10)
+        fprintf(stderr, "[GPU_ME] native-10 pairs open=%llu tf=%llu\n",
+                (unsigned long long)g_ctx.open10, (unsigned long long)g_ctx.tf10);
     fprintf(stderr,
             "[GPU_ME] pairs: %llu  hits: %llu | gpu ms (worker/ME): %.0f/%.0f | ME cv-wait ms: %.0f "
             "(%llu waits, %llu ME computes, %llu acquire fails)\n",
@@ -460,9 +475,24 @@ void evictPairsLocked() {
     }
 }
 
+template <typename Pixel>
+bool buildPyramid(GpuLane& lane, GpuFrame& f) {
+    dim3 blk(16, 16);
+    const int w = g_ctx.padW, h = g_ctx.padH;
+    Pixel* full = reinterpret_cast<Pixel*>(f.full);
+    Pixel* quarter = reinterpret_cast<Pixel*>(f.quarter);
+    Pixel* sixteenth = reinterpret_cast<Pixel*>(f.sixteenth);
+    padKernel<<<dim3(w/16, h/16), blk, 0, lane.stream>>>(
+        lane.dUpload, lane.dUpload + (size_t)g_ctx.w * g_ctx.h, g_ctx.w, g_ctx.h, full, w, h);
+    downsample2xKernel<<<dim3(w/32, h/32), blk, 0, lane.stream>>>(full, w, quarter, w/2, h/2);
+    downsample2xKernel<<<dim3(w/64, h/64), blk, 0, lane.stream>>>(quarter, w/2, sixteenth, w/4, h/4);
+    return cudaStreamSynchronize(lane.stream) == cudaSuccess && cudaGetLastError() == cudaSuccess;
+}
+
 // Takes frameMtx internally. Uploads via the caller's lane and synchronizes
 // that stream before publishing, so the frame is resident for all lanes.
-GpuFrame* ensureFrame(GpuLane& L, uint64_t gen, uint64_t picNum, const uint8_t* y, int stride) {
+GpuFrame* ensureFrame(GpuLane& L, uint64_t gen, uint64_t picNum, const uint8_t* y, int stride,
+                      const uint8_t* low, int lowStride) {
     std::lock_guard<std::mutex> flk(g_ctx.frameMtx);
     auto it = g_ctx.frames.find({gen, picNum});
     if (it != g_ctx.frames.end()) {
@@ -471,17 +501,22 @@ GpuFrame* ensureFrame(GpuLane& L, uint64_t gen, uint64_t picNum, const uint8_t* 
     }
     evictFramesIfNeeded();
     GpuFrame f;
-    if (cudaMalloc(&f.full, g_ctx.fullSize) != cudaSuccess) return nullptr;
-    if (cudaMalloc(&f.quarter, g_ctx.qSize) != cudaSuccess || cudaMalloc(&f.sixteenth, g_ctx.sSize) != cudaSuccess) {
+    const size_t bytes = low ? 2 : 1;
+    if (cudaMalloc(&f.full, bytes * g_ctx.fullSize) != cudaSuccess) return nullptr;
+    if (cudaMalloc(&f.quarter, bytes * g_ctx.qSize) != cudaSuccess || cudaMalloc(&f.sixteenth, bytes * g_ctx.sSize) != cudaSuccess) {
         cudaFree(f.full);
         cudaFree(f.quarter);
         return nullptr;
     }
-    size_t need = (size_t)stride * g_ctx.h;
+    const int pitch = (g_ctx.w + 3) / 4;
+    const size_t upperSize = (size_t)g_ctx.w * g_ctx.h;
+    const size_t need = upperSize + (low ? (size_t)pitch * g_ctx.h : 0);
     if (need > L.uploadCap) {
         cudaFree(L.dUpload);
         cudaFreeHost(L.hUpload);
+        L.dUpload = nullptr;
         if (cudaMalloc(&L.dUpload, need) != cudaSuccess || cudaMallocHost(&L.hUpload, need) != cudaSuccess) {
+            cudaFree(L.dUpload);
             L.dUpload = nullptr;
             L.hUpload = nullptr;
             L.uploadCap = 0;
@@ -492,18 +527,12 @@ GpuFrame* ensureFrame(GpuLane& L, uint64_t gen, uint64_t picNum, const uint8_t* 
         }
         L.uploadCap = need;
     }
-    memcpy(L.hUpload, y, need);
-    bool ok = cudaMemcpyAsync(L.dUpload, L.hUpload, need, cudaMemcpyHostToDevice, L.stream) == cudaSuccess;
-    if (ok) {
-        dim3 blk(16, 16);
-        padKernel<<<dim3((g_ctx.padW + 15) / 16, (g_ctx.padH + 15) / 16), blk, 0, L.stream>>>(
-            L.dUpload, stride, g_ctx.w, g_ctx.h, f.full, g_ctx.padW, g_ctx.padH);
-        downsample2xKernel<<<dim3((g_ctx.padW / 2 + 15) / 16, (g_ctx.padH / 2 + 15) / 16), blk, 0, L.stream>>>(
-            f.full, g_ctx.padW, f.quarter, g_ctx.padW / 2, g_ctx.padH / 2);
-        downsample2xKernel<<<dim3((g_ctx.padW / 4 + 15) / 16, (g_ctx.padH / 4 + 15) / 16), blk, 0, L.stream>>>(
-            f.quarter, g_ctx.padW / 2, f.sixteenth, g_ctx.padW / 4, g_ctx.padH / 4);
-        ok = cudaStreamSynchronize(L.stream) == cudaSuccess;
+    for (int r = 0; r < g_ctx.h; ++r) {
+        memcpy(L.hUpload + (size_t)r * g_ctx.w, y + (size_t)r * stride, g_ctx.w);
+        if (low) memcpy(L.hUpload + upperSize + (size_t)r * pitch, low + (size_t)r * lowStride, pitch);
     }
+    bool ok = cudaMemcpyAsync(L.dUpload, L.hUpload, need, cudaMemcpyHostToDevice, L.stream) == cudaSuccess;
+    if (ok) ok = low ? buildPyramid<uint16_t>(L, f) : buildPyramid<uint8_t>(L, f);
     if (!ok) {
         cudaFree(f.full);
         cudaFree(f.quarter);
@@ -518,13 +547,21 @@ GpuFrame* ensureFrame(GpuLane& L, uint64_t gen, uint64_t picNum, const uint8_t* 
 } // namespace
 
 extern "C" int svt_gpu_me_enabled(void) {
-    static int enabled = -1;
-    if (enabled < 0) {
+    static const bool enabled = [] {
         const char* env = getenv("SVT_GPU_ME");
-        enabled = (env && env[0] == '1') ? 1 : 0;
-        if (enabled) fprintf(stderr, "[GPU_ME] GPU open-loop ME offload ENABLED\n");
-    }
+        if (!env || env[0] != '1') return false;
+        fprintf(stderr, "[GPU_ME] GPU open-loop ME offload ENABLED\n");
+        return true;
+    }();
     return enabled;
+}
+
+extern "C" int svt_gpu_me_native10(void) {
+    static const bool active = [] {
+        const char* env = getenv("SVT_GPU_ME_10BIT");
+        return env && !strcmp(env, "1") && svt_gpu_me_enabled();
+    }();
+    return active;
 }
 
 namespace {
@@ -534,7 +571,8 @@ struct PicHandle {
 };
 } // namespace
 
-extern "C" void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64_t src_pic_num,
+static void* acquireImpl(const uint8_t* src_y, int src_stride, uint64_t src_pic_num,
+                                    const uint8_t* low, int lowStride,
                                     uint64_t generation, const GpuMeRef* refs, int num_refs, int width, int height,
                                     const GpuMeB64Result** bases) {
     if (num_refs <= 0 || num_refs > GPU_ME_MAX_REFS) return nullptr;
@@ -581,14 +619,15 @@ extern "C" void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64
         int launched = 0;
         long long gpuT0 = nowNs();
         {
-            GpuFrame* fs = ensureFrame(L, generation, src_pic_num, src_y, src_stride);
+            GpuFrame* fs = ensureFrame(L, generation, src_pic_num, src_y, src_stride, low, lowStride);
             ok = fs != nullptr;
             if (ok) {
                 MeLaunchArgs largs = {};
                 largs.src = {fs->full, fs->quarter, fs->sixteenth};
                 for (int i = 0; i < num_refs; i++) {
                     if (!mustCompute[i]) continue;
-                    GpuFrame* fr = ensureFrame(L, generation, refs[i].pic_num, refs[i].y, refs[i].stride);
+                    GpuFrame* fr = ensureFrame(L, generation, refs[i].pic_num, refs[i].y, refs[i].stride,
+                                               low ? refs[i].low2 : nullptr, low ? refs[i].low2_stride : 0);
                     if (!fr) {
                         ok = false;
                         break;
@@ -597,8 +636,13 @@ extern "C" void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64
                     slotToRef[launched++] = i;
                 }
                 if (ok) {
-                    mePairKernel<<<dim3(g_ctx.blocks, launched), 256, 0, L.stream>>>(
-                        largs, g_ctx.padW, g_ctx.padH, g_ctx.cols, g_ctx.blocks, L.dResults);
+                    const dim3 grid(g_ctx.blocks, launched);
+                    if (low)
+                        mePairKernel<uint16_t><<<grid, 256, 0, L.stream>>>(
+                            largs, g_ctx.padW, g_ctx.padH, g_ctx.cols, g_ctx.blocks, L.dResults);
+                    else
+                        mePairKernel<uint8_t><<<grid, 256, 0, L.stream>>>(
+                            largs, g_ctx.padW, g_ctx.padH, g_ctx.cols, g_ctx.blocks, L.dResults);
                     ok = cudaMemcpyAsync(L.hResults, L.dResults, sizeof(GpuMeB64Result) * g_ctx.blocks * launched,
                                          cudaMemcpyDeviceToHost, L.stream) == cudaSuccess &&
                         cudaStreamSynchronize(L.stream) == cudaSuccess && cudaGetLastError() == cudaSuccess;
@@ -624,6 +668,7 @@ extern "C" void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64
                 entries[i]->results = std::move(staged[sl]);
                 entries[i]->ready = true;
                 g_ctx.pairsComputed++;
+                if (low) ++(generation == (1ULL << 63) ? g_ctx.open10 : g_ctx.tf10);
             }
         } else {
             for (int i = 0; i < num_refs; i++) {
@@ -666,6 +711,23 @@ extern "C" void* svt_gpu_me_acquire(const uint8_t* src_y, int src_stride, uint64
         bases[i] = entries[i]->results.data();
     }
     return h;
+}
+
+extern "C" void* svt_gpu_me_acquire(const uint8_t* y, int stride, uint64_t pic, uint64_t gen,
+                                    const GpuMeRef* refs, int n, int w, int h, const GpuMeB64Result** bases) {
+    return acquireImpl(y, stride, pic, nullptr, 0, gen, refs, n, w, h, bases);
+}
+
+extern "C" void* svt_gpu_me_acquire10(const GpuMeRef* src, uint64_t gen, const GpuMeRef* refs,
+                                      int n, int w, int h, const GpuMeB64Result** bases) {
+    if (!src || !refs || !bases || w <= 0 || h <= 0 || n < 1 || n > GPU_ME_MAX_REFS) return nullptr;
+    for (int i = -1; i < n; ++i) {
+        const GpuMeRef& p = i < 0 ? *src : refs[i];
+        if (!p.y || !p.low2 || p.stride < w || p.low2_stride < (w + 3) / 4) return nullptr;
+    }
+    // Keep split and byte-only frame and pair caches disjoint.
+    return acquireImpl(src->y, src->stride, src->pic_num, src->low2, src->low2_stride,
+                       gen | (1ULL << 63), refs, n, w, h, bases);
 }
 
 extern "C" void svt_gpu_me_release(void* handle) { delete (PicHandle*)handle; }

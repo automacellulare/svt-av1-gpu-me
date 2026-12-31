@@ -2058,6 +2058,9 @@ static EbErrorType svt_aom_picture_analysis_kernel_iter_inner(void* context) {
             // Get PA ref, copy 8bit luma to pa_ref->input_padded_pic
             pa_ref_obj_                 = (EbPaReferenceObject*)pcs->pa_ref_pic_wrapper->object_ptr;
             pa_ref_obj_->picture_number = pcs->picture_number;
+#ifdef SVT_CUDA_ME
+            svt_gpu_save_low2(pa_ref_obj_, input_pic, scs);
+#endif
             input_padded_pic            = pa_ref_obj_->input_padded_pic;
             if (!scs->allintra) {
                 // 1/4 & 1/16 input picture downsampling through filtering
