@@ -83,14 +83,24 @@ void check(const Plane& a,const Plane& b,const GpuMeB64Result* result,int scale)
 } // namespace
 
 int main() {
-    for (int mode=0; mode<4; ++mode) {
+    for (int mode=0; mode<8; ++mode) {
         Frame a,b;
         uint32_t seed=1234567;
         auto next=[&](){ seed=1664525u*seed+1013904223u; return (int)(seed>>22); };
         for (int y=0;y<H;++y) for (int x=0;x<W;++x)
             b.put(x,y,mode==0 ? 512+(next()&3) : mode==2 ? 0 : next());
-        for (int y=0;y<H;++y) for (int x=0;x<W;++x)
-            a.put(x,y,mode==0 ? b.full.at((x+1)%W,y) : mode==2 ? 1023 : next());
+        for (int y=0;y<H;++y) for (int x=0;x<W;++x) {
+            // Exact matches, a low-bit difference at the final padded
+            // corner, and overlapping search windows in both directions.
+            int v = mode==0 ? b.full.at((x+1)%W,y) : mode==2 ? 1023 : next();
+            if (mode==4) v = b.full.at(x,y);
+            if (mode==5) v = b.full.at(x,y) ^ (x==W-1 && y==H-1 ? 1 : 0);
+            if (mode==6 || mode==7) {
+                int shift = mode==6 ? 4 : -4;
+                v = b.full.at((x+W+shift)%W,(y+H-shift)%H);
+            }
+            a.put(x,y,v);
+        }
         a.pad(); b.pad();
         GpuMeRef src=a.ref(2*mode), ref=b.ref(2*mode+1);
         const GpuMeB64Result* out=nullptr;
