@@ -93,12 +93,23 @@ __device__ __forceinline__ uint32_t rowSad(const uint32_t* src, const Pixel* ref
 // Block-wide (min SAD, min position) reduction; returns winner to all threads.
 template <int THREADS>
 __device__ unsigned long long reduceMinKey(unsigned long long key, unsigned long long* shKey) {
-    shKey[threadIdx.x] = key;
+    static_assert(THREADS % 32 == 0 && THREADS <= 1024, "full warps required");
+    constexpr unsigned mask = 0xffffffffu;
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    // Keep both the SAD and the tie-breaking position in the reduction.
+    #pragma unroll
+    for (int d = 16; d; d >>= 1)
+        key = min(key, __shfl_down_sync(mask, key, d));
+    if (lane == 0) shKey[warp] = key;
     __syncthreads();
-    for (int s = THREADS / 2; s > 0; s >>= 1) {
-        if (threadIdx.x < s) shKey[threadIdx.x] = min(shKey[threadIdx.x], shKey[threadIdx.x + s]);
-        __syncthreads();
+    if (warp == 0) {
+        key = lane < THREADS / 32 ? shKey[lane] : ~0ull;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            key = min(key, __shfl_down_sync(mask, key, d));
+        if (lane == 0) shKey[0] = key;
     }
+    __syncthreads();
     unsigned long long r = shKey[0];
     __syncthreads();
     return r;
@@ -206,9 +217,30 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
     constexpr int words8 = 8 * sizeof(Pixel) / 4;
     constexpr uint32_t scale = sizeof(Pixel) == 2 ? 4u : 1u;
 
+    // A bit-exact match at (0,0) wins for every partition. The full-pel
+    // search always includes zero and penalizes every nonzero vector.
+    // Compare *both* low bits too, including the replicated edge padding.
+    if (sizeof(Pixel) == 2) {
+        unsigned diff = 0;
+        #pragma unroll
+        for (int y = warp; y < B64; y += WARPS) {
+            size_t i = (size_t)(by + y) * w + bx;
+            diff |= reinterpret_cast<const uint32_t*>(src + i)[lane] ^
+                    reinterpret_cast<const uint32_t*>(ref + i)[lane];
+        }
+        if (!__syncthreads_or(diff != 0)) {
+            if (tid < 85) {
+                GpuMeB64Result& out = results[(size_t)ri * blocks + blk];
+                out.mv[tid] = 0;
+                out.sad[tid] = 0;
+            }
+            return;
+        }
+    }
+
     __shared__ __align__(4) Pixel srcShSmall[32 * 32];
     __shared__ __align__(4) Pixel refShSmall[64 * 68 + 4];
-    __shared__ unsigned long long shKey[THREADS];
+    __shared__ unsigned long long shKey[WARPS];
 
     short2 l0 = hme0Phase<THREADS>(reinterpret_cast<const Pixel*>(args.src.sixteenth),
                                    reinterpret_cast<const Pixel*>(args.refs[ri].sixteenth), w / 4, h / 4,
@@ -238,12 +270,17 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
     __shared__ uint32_t scr[WARPS][84];
     unsigned long long key8A = ~0ull, key8B = ~0ull, key16 = ~0ull, key32 = ~0ull, key64 = ~0ull;
 
+    int firstX0 = 0, firstX1 = 0, firstY0 = 0, firstY1 = 0;
     for (int wi = 0; wi < numWin; wi++) {
     int x0, x1, y0, y1;
     clampWindow(winCx[wi], FP_RANGE, -bx, w - B64 - bx, x0, x1);
     clampWindow(winCy[wi], FP_RANGE, -by, h - B64 - by, y0, y1);
     int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
     int numPos = nx * ny;
+    if (wi == 0) {
+        firstX0 = x0; firstX1 = x1;
+        firstY0 = y0; firstY1 = y1;
+    }
     __syncthreads(); // previous window's refSh readers done
     {
         int rw = B64 - 1 + nx, rh = B64 - 1 + ny;
@@ -256,6 +293,11 @@ __global__ void mePairKernel(MeLaunchArgs args, int w, int h, int cols, int bloc
 
     for (int pos = warp; pos < numPos; pos += WARPS) {
         int px = pos % nx, py = pos / nx;
+        // A duplicate position in window 1 always loses the tie to
+        // window 0. The whole warp processes one position together.
+        if (sizeof(Pixel) == 2 && wi && x0 + px >= firstX0 && x0 + px <= firstX1 &&
+            y0 + py >= firstY0 && y0 + py <= firstY1)
+            continue;
         uint32_t sadA = 0, sadB = 0;
         {
             int oA = (py + sub8y) * REF_STRIDE + px + sub8x;
